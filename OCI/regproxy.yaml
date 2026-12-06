@@ -1,0 +1,105 @@
+# regproxy configuration.
+#
+# Every scalar here can also be set from the environment with a REGPROXY_ prefix,
+# which takes precedence over this file. That is what the Docker deployment uses:
+#
+#   REGPROXY_STORE_ROOT=/var/lib/regproxy
+#   REGPROXY_STORE_MAX_SIZE=200GB
+#   REGPROXY_LISTEN=:5000
+#
+# See docs/configuration.md for the full list.
+
+listen: ":5000"
+
+store:
+  root: /var/lib/regproxy
+  # Total size cap. When the store exceeds this, the least recently used
+  # unreferenced blobs are evicted until it fits. This is the setting that
+  # matters on a rotational disk: an age floor alone cannot save a small volume.
+  #
+  # Accepts a byte count or a human-readable size. 0 means unlimited.
+  max_size: 0
+
+  # How long a blob must have been unreferenced by any stored manifest before
+  # garbage collection may remove it. The window exists because a pull can be
+  # mid-resolution: a manifest has named the blob, but that manifest has not
+  # been stored yet.
+  unreferenced_ttl: 168h # 7 days
+
+# Upstream that serves requests arriving without an upstream prefix, which is
+# how Docker Hub traffic reaches us through a configured registry mirror.
+default_upstream: docker.io
+
+upstreams:
+  - name: docker.io
+    host: registry-1.docker.io
+    scheme: https
+    # Docker sends these names; all three mean Docker Hub.
+    prefix_aliases:
+      - registry-1.docker.io
+      - index.docker.io
+
+  - name: ghcr.io
+    host: ghcr.io
+    scheme: https
+    # Public ghcr packages pull anonymously. For private ones, point at a file
+    # holding a token; the path is preferred over an inline secret because a
+    # config file is often readable by more than its owner.
+    # token_file: /etc/regproxy/ghcr.token
+
+# How long a tag-to-digest resolution is served without revalidating upstream.
+# This is the only staleness the cache introduces: digest-keyed content never
+# expires, so a pinned pull is always exact.
+tag_ttl: 10s
+
+# How long an upstream "not found" answer is remembered. Clients resolve an image
+# by trying several candidate manifests, and a name that does not resolve repeats
+# that cost on every pull. Short, because content appears upstream constantly.
+negative_ttl: 30s
+
+# Fetch a manifest's blobs in the background so the next request for them finds
+# them already on disk. This is the largest single improvement to cold-cache
+# latency: without it, the first pull discovers layers one at a time, each
+# costing a full upstream round trip.
+prefetch: true
+# Upper bound on background fetches per manifest resolution, so an image with
+# fifty layers does not start fifty downloads nobody asked for.
+prefetch_max: 8
+
+# Bound on one upstream fetch. Generous, because a cold multi-gigabyte layer on
+# a slow link is legitimately slow, but finite so a wedged upstream cannot hold
+# a single-flight key forever.
+fetch_timeout: 30m
+
+# How often background garbage collection runs. 0 disables it.
+gc_interval: 6h
+
+metrics:
+  # Prometheus endpoint. A separate listener from the registry, so metrics are
+  # never exposed on the registry port.
+  listen: "127.0.0.1:9090"
+
+auth:
+  # htpasswd file for the write path. With no file or no accounts in it, pushes
+  # are refused rather than left open.
+  #
+  # Generate one with:  regproxy htpasswd -o /etc/regproxy/htpasswd <user>
+  # The file is re-read when it changes, so adding a teammate needs no restart.
+  #
+  # Uncomment once you have mounted the file. The container image ships without
+  # one, so pointing at a path that does not exist disables the write path with
+  # a warning rather than preventing startup.
+  # htpasswd_file: /etc/regproxy/htpasswd
+
+limits:
+  # Largest single blob accepted, 0 for unlimited.
+  max_blob_bytes: 0
+  # Simultaneous upstream fetches. Bounds upstream connection count when many
+  # clients miss the cache at once.
+  max_upstream_concurrent: 32
+  # Simultaneous in-flight client responses.
+  max_client_concurrent: 512
+  # Pacing of upstream fetches, per registry. Absorbing bursts locally is much
+  # cheaper than discovering a public registry's rate limit by getting 429s.
+  rate_burst: 8
+  rate_per_second: 4

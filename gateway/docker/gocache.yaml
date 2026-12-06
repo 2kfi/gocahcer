@@ -1,0 +1,26 @@
+listen: ":8080"
+
+oci:
+  config_file: /etc/gocache/oci.yaml
+
+pacman:
+  backend: http://pacoloco:9129
+  architectures:
+    x86_64:
+      pacoloco_repo: archlinux_x86_64
+      paths:
+        core: core/os/x86_64
+        extra: extra/os/x86_64
+        multilib: multilib/os/x86_64
+    aarch64:
+      pacoloco_repo: archlinux_aarch64
+      paths:
+        core: core/os/aarch64
+        extra: extra/os/aarch64
+  repositories:
+    core:
+      architectures: [x86_64, aarch64]
+    extra:
+      architectures: [x86_64, aarch64]
+    multilib:
+      architectures: [x86_64]

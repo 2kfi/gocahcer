@@ -1,0 +1,14 @@
+RAW/
+/apt-cacher-ng/
+/pacman/
+/python-pip/
+
+# Go build and test artifacts
+/gateway/gocache
+/gateway/bin/
+*.test
+coverage.out
+
+# Local runtime state
+*.db
+*.log

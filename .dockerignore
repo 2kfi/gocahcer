@@ -1,0 +1,10 @@
+.git
+.github
+RAW
+apt-cacher-ng
+pacman
+python-pip
+gateway/gocache
+gateway/bin
+*.log
+*.db

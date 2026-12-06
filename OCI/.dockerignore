@@ -1,0 +1,38 @@
+# Keep the build context small and the image reproducible.
+#
+# Without this, `COPY . .` sends .git/, docs, and any local build output into
+# the build stage on every build. Nothing reaches the final image, but the
+# context transfer slows each build and a stray binary in the working tree would
+# be copied in.
+
+# Version control
+.git
+.gitignore
+.github
+
+# Documentation and tests: not needed to compile
+docs/
+scripts/
+README.md
+PLAN.md
+
+# Container and CI definitions
+Dockerfile
+docker-compose.yaml
+.dockerignore
+
+# Local build output
+/regproxy
+/dist/
+*.exe
+*.test
+coverage.out
+
+# Local runtime state and editor noise
+/data/
+secrets/
+*.log
+.idea/
+.vscode/
+*.swp
+.DS_Store

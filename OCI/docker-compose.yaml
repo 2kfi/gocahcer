@@ -1,0 +1,74 @@
+# Local deployment: regproxy in front of a store on a named volume.
+#
+# This is the cache-only shape. Pushes are refused until auth.htpasswd_file
+# points at a real file; see docs/operations.md for setting one up.
+
+services:
+  regproxy:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: regproxy:latest
+    container_name: regproxy
+    restart: unless-stopped
+
+    ports:
+      # The registry port. Put a TLS terminator in front of this.
+      - "127.0.0.1:5000:5000"
+      # Prometheus. Bound to loopback; it should not be publicly reachable.
+      - "127.0.0.1:9090:9090"
+
+    volumes:
+      - regproxy-store:/var/lib/regproxy
+      # Mount the htpasswd file to enable the write path. Without it, pushes
+      # return 405 rather than being accepted anonymously.
+      # - ./secrets/htpasswd:/etc/regproxy/htpasswd:ro
+
+    environment:
+      # Every config scalar can be overridden here. Environment wins over the
+      # config file, which is what makes per-host tuning possible without
+      # rebuilding the image.
+      REGPROXY_STORE_MAX_SIZE: ${REGPROXY_STORE_MAX_SIZE:-200GB}
+      REGPROXY_TAG_TTL: ${REGPROXY_TAG_TTL:-10s}
+      REGPROXY_UNREFERENCED_TTL: ${REGPROXY_UNREFERENCED_TTL:-168h}
+      REGPROXY_PREFETCH: ${REGPROXY_PREFETCH:-true}
+      REGPROXY_LOG_LEVEL: ${REGPROXY_LOG_LEVEL:-info}
+
+      # Write auth. Uncomment to require credentials for pushes.
+      # REGPROXY_AUTH_HTPASSWD_FILE: /etc/regproxy/htpasswd
+
+    command:
+      - "-config"
+      - "/etc/regproxy/regproxy.yaml"
+
+    # The store is the only thing written to, so the rest of the filesystem can
+    # be read-only. This is a cheap way to catch a bug that writes elsewhere.
+    read_only: true
+
+    tmpfs:
+      # Upload sessions stage their bytes here before committing.
+      - /tmp:mode=1777,size=512m
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    deploy:
+      resources:
+        limits:
+          # A proxy streaming multi-gigabyte layers is not memory-hungry; blobs
+          # are written straight to disk and never buffered whole. This ceiling
+          # is a backstop against a runaway, not a working requirement.
+          memory: 1G
+
+volumes:
+  regproxy-store:
