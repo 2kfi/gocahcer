@@ -362,6 +362,7 @@ func TestMirrorAndPrefixedFormsMatch(t *testing.T) {
 	up.manifests["latest"] = []byte(`{"schemaVersion":2}`)
 
 	st, _ := store.Open(t.TempDir())
+	defer st.Flush()
 	cfg := config.Default()
 	cfg.Upstream = []config.Upstream{upstreamCfg}
 	cfg.DefaultUpstream = "docker.io"
