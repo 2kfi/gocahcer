@@ -120,9 +120,6 @@ func isUnescapedPathChar(r rune) bool {
 	}
 }
 
-// translatedPath unescapes each path component independently. Encoded'()*+,;=:@/", r)
-}
-
 // translatedPath unescapes each path component independently. Encoded
 // separators are rejected so an encoded slash cannot smuggle an extra segment
 // past the path validation.

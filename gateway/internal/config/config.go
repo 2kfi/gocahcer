@@ -211,11 +211,6 @@ func isUnescapedPathChar(r rune) bool {
 
 func prefixesOverlap(a, b string) bool {
 	return a != "" && b != "" && (strings.HasPrefix(a, b) || strings.HasPrefix(b, a))
-}'()*+,;=:@/", r)
-}
-
-func prefixesOverlap(a, b string) bool {
-	return a != "" && b != "" && (strings.HasPrefix(a, b) || strings.HasPrefix(b, a))
 }
 
 func validateRelativePath(path string) error {
