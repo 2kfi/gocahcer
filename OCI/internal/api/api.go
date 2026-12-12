@@ -233,7 +233,29 @@ func (a *API) handleTags(w http.ResponseWriter, r *http.Request, rt *route.Route
 	}
 
 	// TagNames is already sorted; the spec requires lexical ordering.
-	tags := paginate(repo.TagNames(), r.URL.Query().Get("n"), r.URL.Query().Get("last"))
+	tagNames := repo.TagNames()
+	if a.fetcher != nil {
+		up, ok := a.canonicalUpstream(rt)
+		if !ok {
+			writeError(w, r, http.StatusBadRequest, codeNameInvalid, "unknown upstream")
+			return
+		}
+		upstreamTags, err := a.fetcher.Tags(r.Context(), up, rt.Repository)
+		if err != nil {
+			switch {
+			case fetch.IsNotFound(err):
+				writeError(w, r, http.StatusNotFound, codeNameInvalid, "repository not known to upstream registry")
+			case fetch.IsUnauthorized(err):
+				writeError(w, r, http.StatusUnauthorized, codeUnauthorized, "upstream registry "+up.Name+" requires credentials that are not configured")
+			default:
+				a.log.Warn("upstream tag listing failed", "upstream", up.Name, "repo", rt.Repository, "err", err)
+				writeError(w, r, http.StatusBadGateway, codeUnsupported, "could not list upstream tags")
+			}
+			return
+		}
+		tagNames = upstreamTags
+	}
+	tags := paginate(tagNames, r.URL.Query().Get("n"), r.URL.Query().Get("last"))
 	writeJSON(w, r, http.StatusOK, tagsResponse{Name: a.localName(rt), Tags: tags})
 }
 

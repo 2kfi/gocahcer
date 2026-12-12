@@ -45,8 +45,9 @@ type Repository struct {
 	store *Store
 	name  string
 
-	mu   sync.RWMutex
-	tags map[string]TagEntry
+	mu        sync.RWMutex
+	persistMu sync.Mutex
+	tags      map[string]TagEntry
 	// blobs records which blobs this repository contains, keyed by digest.
 	// Blobs are stored once globally; this is the per-repository association.
 	blobs map[digest.Digest]int64
@@ -118,25 +119,23 @@ func (r *Repository) ResolveStale(tag string) (TagEntry, bool) {
 
 // Set records a tag's resolution and persists the index.
 func (r *Repository) Set(tag string, d digest.Digest, mediaType string) error {
-	if err := ValidateTag(tag); err != nil {
-		return err
-	}
-	if err := d.Validate(); err != nil {
-		return err
-	}
+	if err := ValidateTag(tag); err != nil { return err }
+	if err := d.Validate(); err != nil { return err }
 
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
 	r.mu.Lock()
 	r.tags[tag] = TagEntry{Digest: d, MediaType: mediaType, FetchedAt: time.Now().UTC()}
-	snapshot := r.snapshotLocked()
 	r.mu.Unlock()
-
-	return r.persist(snapshot)
+	return r.persistCurrent()
 }
 
 // Touch refreshes the timestamp on an existing entry without changing the
 // digest. This is how a hit extends a tag's life: every pull that resolves
 // locally pushes the next revalidation further out.
 func (r *Repository) Touch(tag string) error {
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
 	r.mu.Lock()
 	e, ok := r.tags[tag]
 	if !ok {
@@ -145,10 +144,8 @@ func (r *Repository) Touch(tag string) error {
 	}
 	e.FetchedAt = time.Now().UTC()
 	r.tags[tag] = e
-	snapshot := r.snapshotLocked()
 	r.mu.Unlock()
-
-	return r.persist(snapshot)
+	return r.persistCurrent()
 }
 
 // SetDigest resolves a tag directly to a digest without a media type, for
@@ -164,16 +161,14 @@ func (r *Repository) SetDigest(tag string, d digest.Digest) error {
 
 // Delete removes a tag. Removing an absent tag is not an error.
 func (r *Repository) Delete(tag string) error {
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
 	r.mu.Lock()
 	_, existed := r.tags[tag]
 	delete(r.tags, tag)
-	snapshot := r.snapshotLocked()
 	r.mu.Unlock()
-
-	if !existed {
-		return nil
-	}
-	return r.persist(snapshot)
+	if !existed { return nil }
+	return r.persistCurrent()
 }
 
 // List returns a copy of every tag entry, sorted by tag name.
@@ -206,18 +201,14 @@ func (r *Repository) TagNames() []string {
 // anything. It records the association so that per-repository views stay
 // accurate and a future per-repository deletion has something to work from.
 func (r *Repository) LinkBlob(d digest.Digest, size int64) error {
-	if err := d.Validate(); err != nil {
-		return err
-	}
+	if err := d.Validate(); err != nil { return err }
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
 	r.mu.Lock()
-	if r.blobs == nil {
-		r.blobs = make(map[digest.Digest]int64)
-	}
+	if r.blobs == nil { r.blobs = make(map[digest.Digest]int64) }
 	r.blobs[d] = size
-	snapshot := r.snapshotLocked()
 	r.mu.Unlock()
-
-	return r.persist(snapshot)
+	return r.persistCurrent()
 }
 
 // Blobs returns the blobs this repository is known to contain.
@@ -238,41 +229,21 @@ func (r *Repository) Count() int {
 	return len(r.tags)
 }
 
-func (r *Repository) snapshotLocked() map[string]TagEntry {
-	out := make(map[string]TagEntry, len(r.tags))
-	for k, v := range r.tags {
-		out[k] = v
-	}
-	return out
-}
-
-// persist writes the index atomously. Called outside the lock.
-func (r *Repository) persist(tags map[string]TagEntry) error {
-	// Marshal from the caller's copy so a concurrent mutation cannot produce a
-	// torn write. The blob associations are copied under the read lock for the
-	// same reason.
+// persistCurrent writes a consistent snapshot. Callers serialize it with
+// persistMu so an older snapshot cannot replace a newer one.
+func (r *Repository) persistCurrent() error {
 	r.mu.RLock()
+	tags := make(map[string]TagEntry, len(r.tags))
+	for k, v := range r.tags { tags[k] = v }
 	blobs := make(map[digest.Digest]int64, len(r.blobs))
-	for k, v := range r.blobs {
-		blobs[k] = v
-	}
+	for k, v := range r.blobs { blobs[k] = v }
 	r.mu.RUnlock()
 
 	data, err := json.Marshal(index{Tags: tags, Blobs: blobs})
-	if err != nil {
-		return err
-	}
+	if err != nil { return err }
 	return writeFileAtomicBytes(r.tagsPath(), data)
 }
 
-// TouchAsync refreshes a tag's timestamp in memory and persists it in the
-// background.
-//
-// The in-memory update is what correctness depends on: it keeps a hot tag from
-// being revalidated upstream. The disk write is a durability nicety, and the
-// index is a cache with a TTL, so losing the last few seconds of it to a crash
-// costs one upstream lookup. Deferring it keeps an fsync off the path of every
-// cached pull.
 func (r *Repository) TouchAsync(tag string, onError func(error)) bool {
 	r.mu.Lock()
 	e, ok := r.tags[tag]
@@ -282,13 +253,14 @@ func (r *Repository) TouchAsync(tag string, onError func(error)) bool {
 	}
 	e.FetchedAt = time.Now().UTC()
 	r.tags[tag] = e
-	snapshot := r.snapshotLocked()
 	r.mu.Unlock()
 
 	r.pending.Add(1)
 	go func() {
 		defer r.pending.Done()
-		if err := r.persist(snapshot); err != nil && onError != nil {
+		r.persistMu.Lock()
+		defer r.persistMu.Unlock()
+		if err := r.persistCurrent(); err != nil && onError != nil {
 			onError(err)
 		}
 	}()

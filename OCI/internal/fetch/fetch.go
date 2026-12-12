@@ -115,6 +115,11 @@ func (f *Fetcher) fetchContext(ctx context.Context) (context.Context, context.Ca
 // A digest reference is immutable, so it is cached forever and never
 // revalidated. A tag reference is a mutable pointer: it is cached for TagTTL and
 // revalidated after that, which is the only staleness this system introduces.
+func (f *Fetcher) Tags(ctx context.Context, u config.Upstream, repo string) ([]string, error) {
+	tags, err := f.upstream.Tags(ctx, u, repo)
+	return tags, translateNotFound(err)
+}
+
 func (f *Fetcher) Manifest(ctx context.Context, u config.Upstream, repo, ref string) (*ManifestResult, error) {
 	repoKey, err := f.repositoryKey(u, repo)
 	if err != nil {
