@@ -24,3 +24,15 @@ pacman:
       architectures: [x86_64, aarch64]
     multilib:
       architectures: [x86_64]
+
+# Uncomment when these backends are deployed on the same container network.
+#
+# apt:
+#   backend: http://apt-cacher-ng:3142
+#   prefix: /apt/
+#   strip_prefix: true
+#
+# pypi:
+#   backend: http://devpi:3141
+#   prefix: /root/pypi/
+#   outside_url: https://packages.example.test
