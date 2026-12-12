@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -515,3 +516,84 @@ func openBlob(t *testing.T, st *store.Store, d digest.Digest) ([]byte, digest.Di
 }
 
 var _ = upstream.ErrNotFound
+
+type failingUploadBody struct { sent bool }
+func (b *failingUploadBody) Read(p []byte) (int, error) {
+	if b.sent { return 0, io.EOF }
+	b.sent = true
+	return copy(p, []byte("bad")), io.ErrUnexpectedEOF
+}
+func (b *failingUploadBody) Close() error { return nil }
+
+func TestUnknownLengthPatchCannotExceedBlobLimit(t *testing.T) {
+	a, _, srv := newWriteAPI(t, "alice", "secret")
+	a.uploads.maxBlobBytes = 8
+	resp, _ := do(t, srv, http.MethodPost, "/v2/team/app/blobs/uploads/", "alice", "secret", nil)
+	loc := resp.Header.Get("Location")
+	tooLarge, _ := do(t, srv, http.MethodPatch, loc, "alice", "secret",
+		io.NopCloser(strings.NewReader("123456789")), "Content-Type", "application/octet-stream")
+	if tooLarge.StatusCode != http.StatusRequestEntityTooLarge { t.Fatalf("unknown-length PATCH = %d, want 413", tooLarge.StatusCode) }
+	valid, body := do(t, srv, http.MethodPatch, loc, "alice", "secret",
+		bytes.NewReader([]byte("12345678")), "Content-Type", "application/octet-stream")
+	if valid.StatusCode != http.StatusAccepted { t.Fatalf("retry PATCH = %d: %s", valid.StatusCode, body) }
+	d := digest.FromBytes([]byte("12345678"))
+	finish, finishBody := do(t, srv, http.MethodPut, loc+"?digest="+d.String(), "alice", "secret", nil)
+	if finish.StatusCode != http.StatusCreated { t.Fatalf("finish = %d: %s", finish.StatusCode, finishBody) }
+}
+
+func TestUnknownLengthFinalPutIsConsumedAndLimited(t *testing.T) {
+	a, _, srv := newWriteAPI(t, "alice", "secret")
+	a.uploads.maxBlobBytes = 8
+	resp, _ := do(t, srv, http.MethodPost, "/v2/team/app/blobs/uploads/", "alice", "secret", nil)
+	loc := resp.Header.Get("Location")
+	content := "unknown-length"
+	d := digest.FromBytes([]byte(content))
+	finish, _ := do(t, srv, http.MethodPut, loc+"?digest="+d.String(), "alice", "secret",
+		io.NopCloser(strings.NewReader(content)), "Content-Type", "application/octet-stream")
+	if finish.StatusCode != http.StatusRequestEntityTooLarge { t.Fatalf("unknown-length PUT = %d, want 413", finish.StatusCode) }
+	if got := a.ActiveUploads(); got != 0 { t.Fatalf("active uploads = %d, want 0", got) }
+}
+
+func TestFailedPatchRollsBackUnacknowledgedBytes(t *testing.T) {
+	a, _, srv := newWriteAPI(t, "alice", "secret")
+	resp, _ := do(t, srv, http.MethodPost, "/v2/team/app/blobs/uploads/", "alice", "secret", nil)
+	loc := resp.Header.Get("Location")
+	id := loc[strings.LastIndex(loc, "/")+1:]
+	session, err := a.uploads.Get(id, "team/app")
+	if err != nil { t.Fatalf("Get session: %v", err) }
+	req := httptest.NewRequest(http.MethodPatch, srv.URL+loc, nil)
+	req.Body = &failingUploadBody{}
+	rec := httptest.NewRecorder()
+	a.uploadAppend(rec, req, session)
+	session.mu.Unlock()
+	if rec.Code != http.StatusInternalServerError { t.Fatalf("PATCH = %d, want 500", rec.Code) }
+	if session.size != 0 { t.Fatalf("session size = %d, want 0", session.size) }
+	info, err := session.file.Stat()
+	if err != nil { t.Fatalf("stat upload temp: %v", err) }
+	if info.Size() != 0 { t.Fatalf("temp file size = %d, want 0", info.Size()) }
+}
+
+func TestConcurrentChunksAreSerializedAndRangeChecked(t *testing.T) {
+	_, _, srv := newWriteAPI(t, "alice", "secret")
+	resp, _ := do(t, srv, http.MethodPost, "/v2/team/app/blobs/uploads/", "alice", "secret", nil)
+	loc := resp.Header.Get("Location")
+	var wg sync.WaitGroup
+	statuses := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, _ := do(t, srv, http.MethodPatch, loc, "alice", "secret",
+				bytes.NewReader([]byte("abc")), "Content-Type", "application/octet-stream", "Content-Range", "bytes 0-2")
+			statuses <- resp.StatusCode
+		}()
+	}
+	wg.Wait()
+	close(statuses)
+	accepted, rejected := 0, 0
+	for status := range statuses {
+		if status == http.StatusAccepted { accepted++ }
+		if status == http.StatusRequestedRangeNotSatisfiable { rejected++ }
+	}
+	if accepted != 1 || rejected != 1 { t.Fatalf("concurrent chunk statuses accepted=%d rejected=%d", accepted, rejected) }
+}

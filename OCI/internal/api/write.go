@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,38 +123,29 @@ func (a *API) handleBlobMount(w http.ResponseWriter, r *http.Request, rt *route.
 // handleUpload operates on an existing session: PATCH appends, PUT finalizes,
 // DELETE aborts, GET reports progress.
 func (a *API) handleUpload(w http.ResponseWriter, r *http.Request, rt *route.Route) {
-	if !a.authorize(w, r) {
-		return
-	}
-
+	if !a.authorize(w, r) { return }
 	session, err := a.uploads.Get(rt.UploadID, rt.Repository)
 	if err != nil {
 		if err == errUploadNotFound || err == errUploadWrongRepo {
-			// Both cases are indistinguishable from outside, deliberately: a
-			// client should not learn that an id exists in another repository.
 			writeError(w, r, http.StatusNotFound, codeBlobUploadUnknown, "upload unknown to registry")
 			return
 		}
 		writeError(w, r, http.StatusInternalServerError, codeUnsupported, "upload session error")
 		return
 	}
-
+	defer session.mu.Unlock()
 	switch r.Method {
 	case http.MethodGet:
 		w.Header().Set("Range", fmt.Sprintf("0-%d", session.size-1))
 		w.Header().Set("Docker-Upload-UUID", session.id)
 		w.WriteHeader(http.StatusNoContent)
-
 	case http.MethodDelete:
-		_ = a.uploads.Cancel(session.id)
+		a.uploads.CancelLocked(session)
 		w.WriteHeader(http.StatusNoContent)
-
 	case http.MethodPatch:
 		a.uploadAppend(w, r, session)
-
 	case http.MethodPut:
 		a.uploadFinish(w, r, rt, session)
-
 	default:
 		w.Header().Set("Allow", "GET, HEAD, PATCH, PUT, DELETE")
 		writeError(w, r, http.StatusMethodNotAllowed, codeUnsupported, "unsupported method on an upload")
@@ -162,21 +154,41 @@ func (a *API) handleUpload(w http.ResponseWriter, r *http.Request, rt *route.Rou
 
 // uploadAppend streams a chunk into the session's temporary file.
 func (a *API) uploadAppend(w http.ResponseWriter, r *http.Request, session *uploadSession) {
-	if a.uploads.maxBlobBytes > 0 && session.size+r.ContentLength > a.uploads.maxBlobBytes {
+	originalSize := session.size
+	expectedChunk, err := parseUploadContentRange(r.Header.Get("Content-Range"), originalSize)
+	if err != nil {
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, err.Error())
+		return
+	}
+	reader := io.Reader(r.Body)
+	remaining := int64(0)
+	limited := a.uploads.maxBlobBytes > 0
+	if limited {
+		remaining = a.uploads.maxBlobBytes - originalSize
+		if remaining < 0 { remaining = 0 }
+		reader = &io.LimitedReader{R:r.Body, N:remaining+1}
+	}
+	n, copyErr := io.Copy(session.file, reader)
+	if copyErr != nil {
+		if err := rollbackUpload(session, originalSize); err != nil {
+			writeError(w, r, http.StatusInternalServerError, codeUnsupported, "could not restore upload after a failed chunk")
+		} else {
+			writeError(w, r, http.StatusInternalServerError, codeUnsupported, "could not write upload chunk")
+		}
+		return
+	}
+	if limited && n > remaining {
+		_ = rollbackUpload(session, originalSize)
 		writeError(w, r, http.StatusRequestEntityTooLarge, codeUnsupported, "upload exceeds the configured maximum blob size")
 		return
 	}
-
-	n, err := io.Copy(session.file, r.Body)
-	if err != nil {
-		// The partial write stays on disk and the session survives, so the
-		// client can resume from the last acknowledged byte.
-		writeError(w, r, http.StatusInternalServerError, codeUnsupported, "could not write upload chunk")
+	if expectedChunk >= 0 && n != expectedChunk {
+		_ = rollbackUpload(session, originalSize)
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, "chunk size does not match Content-Range")
 		return
 	}
-	session.size += n
+	session.size = originalSize + n
 	session.updatedAt = time.Now()
-
 	w.Header().Set("Location", uploadLocation(r.URL.Path, session.id))
 	w.Header().Set("Range", fmt.Sprintf("0-%d", session.size-1))
 	w.Header().Set("Docker-Upload-UUID", session.id)
@@ -185,20 +197,41 @@ func (a *API) uploadAppend(w http.ResponseWriter, r *http.Request, session *uplo
 
 // uploadFinish verifies and stores a completed upload.
 func (a *API) uploadFinish(w http.ResponseWriter, r *http.Request, rt *route.Route, session *uploadSession) {
-	// A monolithic PUT carries the whole blob in the request body.
-	if r.ContentLength > 0 {
-		if _, err := io.Copy(session.file, r.Body); err != nil {
-			writeError(w, r, http.StatusInternalServerError, codeUnsupported, "could not write upload")
-			return
-		}
-		session.size += r.ContentLength
+	originalSize := session.size
+	expectedChunk, err := parseUploadContentRange(r.Header.Get("Content-Range"), originalSize)
+	if err != nil {
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, err.Error())
+		return
 	}
+	reader := io.Reader(r.Body)
+	remaining := int64(0)
+	limited := a.uploads.maxBlobBytes > 0
+	if limited {
+		remaining = a.uploads.maxBlobBytes - originalSize
+		if remaining < 0 { remaining = 0 }
+		reader = &io.LimitedReader{R:r.Body, N:remaining+1}
+	}
+	n, copyErr := io.Copy(session.file, reader)
+	if copyErr != nil {
+		_ = rollbackUpload(session, originalSize)
+		writeError(w, r, http.StatusInternalServerError, codeUnsupported, "could not write upload")
+		return
+	}
+	if limited && n > remaining {
+		a.uploads.CancelLocked(session)
+		writeError(w, r, http.StatusRequestEntityTooLarge, codeUnsupported, "upload exceeds the configured maximum blob size")
+		return
+	}
+	if expectedChunk >= 0 && n != expectedChunk {
+		_ = rollbackUpload(session, originalSize)
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, "final chunk size does not match Content-Range")
+		return
+	}
+	session.size = originalSize + n
+	session.updatedAt = time.Now()
 
 	dgstParam := r.URL.Query().Get("digest")
 	if dgstParam == "" {
-		// The spec allows omitting it when a single chunk was sent, but we
-		// always know the size, so requiring it keeps the stored blob
-		// addressable by digest. Refusing is better than guessing.
 		writeError(w, r, http.StatusBadRequest, codeDigestInvalid, "a digest query parameter is required")
 		return
 	}
@@ -207,29 +240,43 @@ func (a *API) uploadFinish(w http.ResponseWriter, r *http.Request, rt *route.Rou
 		writeError(w, r, http.StatusBadRequest, codeDigestInvalid, "invalid digest: "+err.Error())
 		return
 	}
-
-	committed, size, err := a.uploads.Commit(session.id, digestRef{digest: d, size: session.size})
+	committed, size, err := a.uploads.Commit(session, digestRef{digest:d, size:session.size})
 	if err != nil {
-		if err == errUploadNotFound {
-			writeError(w, r, http.StatusNotFound, codeBlobUploadUnknown, "upload unknown to registry")
-			return
-		}
 		if errors.Is(err, store.ErrDigestMismatch) {
-			// The bytes are not what the client said. Refuse, and discard.
 			writeError(w, r, http.StatusBadRequest, codeDigestInvalid, err.Error())
 			return
 		}
 		writeError(w, r, http.StatusInternalServerError, codeUnsupported, "could not store upload")
 		return
 	}
-
 	if err := a.linkBlob(rt.Repository, committed, size); err != nil {
 		a.log.Warn("could not link uploaded blob", "repo", rt.Repository, "err", err)
 	}
-
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/blobs/%s", rt.Repository, committed))
 	w.Header().Set("Docker-Content-Digest", committed.String())
 	w.WriteHeader(http.StatusCreated)
+}
+
+func parseUploadContentRange(value string, offset int64) (int64, error) {
+	if value == "" { return -1, nil }
+	unit, span, ok := strings.Cut(strings.TrimSpace(value), " ")
+	if !ok || !strings.EqualFold(unit, "bytes") { return -1, fmt.Errorf("invalid Content-Range %q", value) }
+	first, last, ok := strings.Cut(span, "-")
+	if !ok { return -1, fmt.Errorf("invalid Content-Range %q", value) }
+	start, err := strconv.ParseInt(first, 10, 64)
+	if err != nil { return -1, fmt.Errorf("invalid Content-Range %q", value) }
+	end, err := strconv.ParseInt(last, 10, 64)
+	if err != nil || end < start || start != offset {
+		return -1, fmt.Errorf("Content-Range must begin at byte %d", offset)
+	}
+	return end-start+1, nil
+}
+
+func rollbackUpload(session *uploadSession, size int64) error {
+	if err := session.file.Truncate(size); err != nil { return err }
+	if _, err := session.file.Seek(size, io.SeekStart); err != nil { return err }
+	session.size = size
+	return nil
 }
 
 // handlePutBlob completes a monolithic upload in one request.
