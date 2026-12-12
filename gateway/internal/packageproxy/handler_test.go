@@ -108,3 +108,11 @@ func TestRejectsUnsafeConfiguration(t *testing.T) {
 		t.Error("New accepted a non-HTTP backend")
 	}
 }
+
+func TestRejectsPrefixesThatNeedEscaping(t *testing.T) {
+	for _, prefix := range []string{"/café/", "/apt cache/"} {
+		if _, err := New("http://backend:3142", prefix, true, ""); err == nil {
+			t.Errorf("New accepted prefix %q", prefix)
+		}
+	}
+}

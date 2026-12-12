@@ -21,6 +21,7 @@ package gc
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
@@ -322,10 +323,9 @@ func (c *Collector) mark() (map[digest.Digest]bool, error) {
 	walkErr := c.store.WalkManifests(func(md digest.Digest) error {
 		body, _, err := c.store.ReadManifest(md)
 		if err != nil {
-			// A manifest we cannot parse cannot be walked for references.
-			// Treat it as protecting nothing and let its own age decide.
-			c.log.Debug("could not read manifest during mark", "digest", md, "err", err)
-			return nil
+			// Without the body we cannot establish reachability. Abort this pass
+			// rather than risk evicting blobs still needed by this manifest.
+			return fmt.Errorf("read manifest %s during GC mark: %w", md, err)
 		}
 		for _, d := range referencedDigests(body) {
 			live[d] = true

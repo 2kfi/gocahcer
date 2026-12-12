@@ -95,12 +95,24 @@ func validatePrefix(prefix string) error {
 		strings.Contains(prefix, "//") || strings.ContainsAny(prefix, "\\?#%\x00") {
 		return errors.New("prefix must be a clean absolute path ending in /")
 	}
+	for _, r := range prefix {
+		if !isUnescapedPathChar(r) {
+			return fmt.Errorf("prefix character %q must be URL-escaped", r)
+		}
+	}
 	for _, segment := range strings.Split(strings.Trim(prefix, "/"), "/") {
 		if segment == "" || segment == "." || segment == ".." {
 			return fmt.Errorf("invalid prefix segment %q", segment)
 		}
 	}
 	return nil
+}
+
+func isUnescapedPathChar(r rune) bool {
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		return true
+	}
+	return strings.ContainsRune("-._~!// translatedPath unescapes each path component independently. Encoded'()*+,;=:@/", r)
 }
 
 // translatedPath unescapes each path component independently. Encoded

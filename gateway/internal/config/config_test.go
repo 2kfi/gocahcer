@@ -151,3 +151,13 @@ func validConfig() Config {
 	}
 	return cfg
 }
+
+func TestValidateRejectsPrefixesThatNeedEscaping(t *testing.T) {
+	for _, prefix := range []string{"/café/", "/apt cache/"} {
+		cfg := validConfig()
+		cfg.APT = PackageProxy{Backend: "http://apt-cacher-ng:3142", Prefix: prefix, StripPrefix: true}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate accepted prefix %q", prefix)
+		}
+	}
+}

@@ -28,9 +28,10 @@ type fakeRegistry struct {
 	t *testing.T
 
 	mu        sync.Mutex
-	manifests map[string][]byte // ref -> body
-	blobs     map[string][]byte // digest -> content
-	mediaType map[string]string
+	manifests    map[string][]byte // ref -> body
+	blobs        map[string][]byte // digest -> content
+	mediaType    map[string]string
+	missingRepos map[string]bool
 
 	// Request counters.
 	blobRequests     atomic.Int64
@@ -49,8 +50,9 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 		t:         t,
 		manifests: map[string][]byte{},
 		blobs:     map[string][]byte{},
-		mediaType: map[string]string{},
-		delay:     50 * time.Millisecond,
+		mediaType:    map[string]string{},
+		missingRepos: map[string]bool{},
+		delay:        50 * time.Millisecond,
 	}
 	mux := http.NewServeMux()
 
@@ -100,8 +102,12 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 				time.Sleep(f.delay)
 			}
 			d := path[strings.LastIndex(path, "/blobs/")+len("/blobs/"):]
+			repo := path[:strings.LastIndex(path, "/blobs/")]
+			f.mu.Lock()
+			missing := f.missingRepos[repo]
 			body, ok := f.blobs[d]
-			if !ok {
+			f.mu.Unlock()
+			if missing || !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
@@ -511,3 +517,24 @@ func TestInvalidRepositoryRejected(t *testing.T) {
 
 var _ = fmt.Sprintf
 var _ io.Reader = (*bytes.Reader)(nil)
+
+func TestBlobNegativeCacheIsScopedToRepository(t *testing.T) {
+	f, st, reg := newTestFetcher(t)
+	u := reg.upstreamFor(t)
+	d := reg.addBlob([]byte("same immutable content in two repositories"))
+
+	reg.mu.Lock()
+	reg.missingRepos["library/missing"] = true
+	reg.mu.Unlock()
+
+	missingErr := make(chan error, 1)
+	presentErr := make(chan error, 1)
+	go func() { missingErr <- f.EnsureBlob(context.Background(), u, "library/missing", d) }()
+	time.Sleep(5 * time.Millisecond)
+	go func() { presentErr <- f.EnsureBlob(context.Background(), u, "library/present", d) }()
+
+	if err := <-missingErr; !IsNotFound(err) { t.Fatalf("missing repo error = %v, want not found", err) }
+	if err := <-presentErr; err != nil { t.Fatalf("present repo blocked by another repo's 404: %v", err) }
+	if !st.HasBlob(d) { t.Fatal("content available from the second repository was not cached") }
+	if got := reg.blobRequests.Load(); got < 2 { t.Fatalf("upstream requests = %d, want independent origin lookups", got) }
+}
