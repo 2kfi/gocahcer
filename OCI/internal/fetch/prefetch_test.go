@@ -248,13 +248,13 @@ func TestNegativeCacheClearedOnHit(t *testing.T) {
 	// A negative entry for a digest we already hold locally. The blob must be
 	// in the local store for this to be meaningful: addBlob only populates the
 	// fake upstream.
-	f.MarkNegative(d)
+	f.MarkNegative(u, "library/test", d)
 	storeBlob(t, st, content)
 
 	if err := f.EnsureBlob(context.Background(), u, "library/test", d); err != nil {
 		t.Fatalf("a stored blob was masked by a negative entry: %v", err)
 	}
-	if f.IsNegative(d) {
+	if f.IsNegative(u, "library/test", d) {
 		t.Error("negative entry survived a successful hit")
 	}
 }

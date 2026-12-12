@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -357,4 +359,23 @@ func TestLargeManifestAllReferencesMarked(t *testing.T) {
 	if res.BlobsRemoved != 0 {
 		t.Errorf("collected %d of 41 referenced blobs", res.BlobsRemoved)
 	}
+}
+
+func TestUnreadableManifestAbortsCollection(t *testing.T) {
+	st := newTestStore(t)
+	configBlob := putBlob(t, st, []byte("config"))
+	layer := putBlob(t, st, []byte("referenced layer"))
+	manifest := putManifest(t, st, configBlob, layer)
+	unreferenced := putBlob(t, st, bytes.Repeat([]byte("unreferenced"), 20))
+
+	manifestType := filepath.Join(st.Root(), "manifests", "sha256", manifest.Hex()[:2], manifest.Hex()+".type")
+	if err := os.Remove(manifestType); err != nil { t.Fatalf("remove manifest sidecar: %v", err) }
+
+	cfg := config.Default()
+	cfg.Store.MaxSize = 1
+	cfg.Store.UnreferencedTTL = time.Nanosecond
+	collector := New(st, cfg, nil)
+	if _, err := collector.Collect(context.Background()); err == nil { t.Fatal("Collect succeeded despite an unreadable manifest") }
+	if !st.HasBlob(layer) || !st.HasBlob(configBlob) { t.Fatal("GC deleted content possibly referenced by unreadable manifest") }
+	if !st.HasBlob(unreferenced) { t.Fatal("GC evicted unrelated content after failing to establish reachability") }
 }

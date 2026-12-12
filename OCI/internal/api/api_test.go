@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +49,14 @@ func newFakeUpstream(t *testing.T) (*fakeUpstream, config.Upstream) {
 		p := strings.TrimPrefix(r.URL.Path, "/v2/")
 
 		switch {
+		case strings.HasSuffix(p, "/tags/list"):
+			tags := make([]string, 0, len(f.manifests))
+			for tag := range f.manifests { tags = append(tags, tag) }
+			sort.Strings(tags)
+			json.NewEncoder(w).Encode(map[string]any{
+				"name": strings.TrimSuffix(p, "/tags/list"),
+				"tags": tags,
+			})
 		case strings.Contains(p, "/manifests/"):
 			ref := p[strings.LastIndex(p, "/manifests/")+len("/manifests/"):]
 			body, ok := f.manifests[ref]
@@ -617,3 +626,17 @@ func TestUpstreamUnreachableIsBadGateway(t *testing.T) {
 }
 
 var _ = context.Background
+
+func TestTagsListFetchesColdUpstream(t *testing.T) {
+	_, up, srv := newTestAPI(t)
+	up.manifests["latest"] = []byte(`{"schemaVersion":2}`)
+	up.manifests["v1"] = []byte(`{"schemaVersion":2,"version":1}`)
+
+	status, _, body := get(t, srv, http.MethodGet, "/v2/library/cold/tags/list")
+	if status != http.StatusOK { t.Fatalf("status = %d, want 200: %s", status, body) }
+	var tr tagsResponse
+	if err := json.Unmarshal(body, &tr); err != nil { t.Fatalf("tags response is not JSON: %s", body) }
+	if len(tr.Tags) != 2 || tr.Tags[0] != "latest" || tr.Tags[1] != "v1" {
+		t.Fatalf("cold upstream tags = %v, want [latest v1]", tr.Tags)
+	}
+}

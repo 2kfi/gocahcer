@@ -42,7 +42,7 @@ type Fetcher struct {
 	prefetchBudget atomic.Int64
 	// negative caches recent "not found" answers.
 	negativeMu sync.Mutex
-	negative   map[digest.Digest]negativeEntry
+	negative   map[negativeKey]negativeEntry
 }
 
 // New builds a Fetcher.
@@ -60,7 +60,7 @@ func New(st *store.Store, up *upstream.Client, cfg config.Config, log *slog.Logg
 		cfg:      cfg,
 		log:      log,
 		metrics:  collectorMetrics,
-		negative: make(map[digest.Digest]negativeEntry),
+		negative: make(map[negativeKey]negativeEntry),
 	}
 	f.ResetPrefetchBudget()
 	return f
@@ -115,6 +115,11 @@ func (f *Fetcher) fetchContext(ctx context.Context) (context.Context, context.Ca
 // A digest reference is immutable, so it is cached forever and never
 // revalidated. A tag reference is a mutable pointer: it is cached for TagTTL and
 // revalidated after that, which is the only staleness this system introduces.
+func (f *Fetcher) Tags(ctx context.Context, u config.Upstream, repo string) ([]string, error) {
+	tags, err := f.upstream.Tags(ctx, u, repo)
+	return tags, translateNotFound(err)
+}
+
 func (f *Fetcher) Manifest(ctx context.Context, u config.Upstream, repo, ref string) (*ManifestResult, error) {
 	repoKey, err := f.repositoryKey(u, repo)
 	if err != nil {
@@ -193,6 +198,12 @@ func (f *Fetcher) ResetPrefetchBudget() {
 }
 
 // negativeEntry records that something was recently absent upstream.
+type negativeKey struct {
+	upstream string
+	repo     string
+	digest   digest.Digest
+}
+
 type negativeEntry struct {
 	until time.Time
 }
@@ -208,31 +219,32 @@ type negativeEntry struct {
 // The window is short on purpose. Content appears upstream constantly, and a
 // cache that hid a newly pushed image for minutes would be worse than the round
 // trip it saved.
-func (f *Fetcher) IsNegative(d digest.Digest) bool {
+func (f *Fetcher) IsNegative(u config.Upstream, repo string, d digest.Digest) bool {
+	key := negativeKey{upstream: u.Name, repo: repo, digest: d}
 	f.negativeMu.Lock()
 	defer f.negativeMu.Unlock()
-	e, ok := f.negative[d]
-	if !ok {
-		return false
-	}
+	e, ok := f.negative[key]
+	if !ok { return false }
 	if time.Now().After(e.until) {
-		delete(f.negative, d)
+		delete(f.negative, key)
 		return false
 	}
 	return true
 }
 
-// MarkNegative records that an object is absent upstream.
-func (f *Fetcher) MarkNegative(d digest.Digest) {
+// MarkNegative records that an object is absent at one upstream repository.
+func (f *Fetcher) MarkNegative(u config.Upstream, repo string, d digest.Digest) {
+	key := negativeKey{upstream: u.Name, repo: repo, digest: d}
 	f.negativeMu.Lock()
-	f.negative[d] = negativeEntry{until: time.Now().Add(f.negativeTTL())}
+	f.negative[key] = negativeEntry{until: time.Now().Add(f.negativeTTL())}
 	f.negativeMu.Unlock()
 }
 
 // ClearNegative forgets a negative entry, used once the object appears.
-func (f *Fetcher) ClearNegative(d digest.Digest) {
+func (f *Fetcher) ClearNegative(u config.Upstream, repo string, d digest.Digest) {
+	key := negativeKey{upstream: u.Name, repo: repo, digest: d}
 	f.negativeMu.Lock()
-	delete(f.negative, d)
+	delete(f.negative, key)
 	f.negativeMu.Unlock()
 }
 
@@ -258,7 +270,7 @@ func (f *Fetcher) manifestByDigest(ctx context.Context, u config.Upstream, repoK
 	}
 	f.store.RecordMiss()
 
-	key := "manifest:dig:" + d.String()
+	key := "manifest:dig:" + repoKey + ":" + d.String()
 	_, err, shared := f.group.Do(key, func() (any, error) {
 		// Re-check inside the flight: another caller may have populated the
 		// store between our miss and acquiring this key.
@@ -332,7 +344,7 @@ func (f *Fetcher) manifestByTag(ctx context.Context, u config.Upstream, repoKey,
 	// coalescing, but we must confirm against upstream.
 	f.store.RecordMiss()
 
-	key := "manifest:tag:" + repo + ":" + tag
+	key := "manifest:tag:" + repoKey + ":" + tag
 	_, err, _ = f.group.Do(key, func() (any, error) {
 		// Another caller may have refreshed the tag while we waited.
 		if e, ok := r.Resolve(tag, f.cfg.TagTTL); ok && f.store.HasManifest(e.Digest) {
@@ -378,19 +390,21 @@ func (f *Fetcher) manifestByTag(ctx context.Context, u config.Upstream, repoKey,
 // through ghcr.io and through Docker Hub is one download, and two different
 // repositories referencing the same digest share it too.
 func (f *Fetcher) EnsureBlob(ctx context.Context, u config.Upstream, repo string, d digest.Digest) error {
+	repoKey, err := f.repositoryKey(u, repo)
+	if err != nil { return err }
 	if f.store.HasBlob(d) {
-		f.ClearNegative(d)
+		f.ClearNegative(u, repo, d)
 		f.store.RecordHit()
 		return nil
 	}
 	// A recently confirmed absence upstream is remembered so repeated attempts
 	// on a missing digest do not each cost a round trip.
-	if f.IsNegative(d) {
+	if f.IsNegative(u, repo, d) {
 		return fmt.Errorf("%w: blob %s", ErrNotFound, d)
 	}
 	f.store.RecordMiss()
 
-	key := "blob:" + d.String()
+	key := "blob:" + repoKey + ":" + d.String()
 	res := f.group.DoChan(key, func() (any, error) {
 		// Re-check under the flight lock: a concurrent caller that was
 		// already writing this blob may have finished.
@@ -428,16 +442,16 @@ func (f *Fetcher) EnsureBlob(ctx context.Context, u config.Upstream, repo string
 	// package's sentinel here would never match and nothing would be remembered.
 	if err := translateNotFound(wait(ctx, res)); err != nil {
 		if errors.Is(err, ErrNotFound) {
-			f.MarkNegative(d)
+			f.MarkNegative(u, repo, d)
 		}
 		return err
 	}
 
-	if !f.store.HasBlob(d) {
-		f.MarkNegative(d)
+		if !f.store.HasBlob(d) {
+		f.MarkNegative(u, repo, d)
 		return fmt.Errorf("%w: blob %s", ErrNotFound, d)
 	}
-	f.ClearNegative(d)
+	f.ClearNegative(u, repo, d)
 	return nil
 }
 
