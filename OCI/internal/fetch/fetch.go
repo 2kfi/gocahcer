@@ -447,8 +447,8 @@ func (f *Fetcher) EnsureBlob(ctx context.Context, u config.Upstream, repo string
 		return err
 	}
 
-	if !f.store.HasBlob(d) {
-		f.MarkNegative(d)
+		if !f.store.HasBlob(d) {
+		f.MarkNegative(u, repo, d)
 		return fmt.Errorf("%w: blob %s", ErrNotFound, d)
 	}
 	f.ClearNegative(u, repo, d)
