@@ -155,6 +155,10 @@ func (a *API) handleUpload(w http.ResponseWriter, r *http.Request, rt *route.Rou
 // uploadAppend streams a chunk into the session's temporary file.
 func (a *API) uploadAppend(w http.ResponseWriter, r *http.Request, session *uploadSession) {
 	originalSize := session.size
+	if strings.TrimSpace(r.Header.Get("Content-Range")) == "" {
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, "Content-Range is required for upload chunks")
+		return
+	}
 	expectedChunk, err := parseUploadContentRange(r.Header.Get("Content-Range"), originalSize)
 	if err != nil {
 		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, err.Error())
@@ -182,7 +186,7 @@ func (a *API) uploadAppend(w http.ResponseWriter, r *http.Request, session *uplo
 		writeError(w, r, http.StatusRequestEntityTooLarge, codeUnsupported, "upload exceeds the configured maximum blob size")
 		return
 	}
-	if expectedChunk >= 0 && n != expectedChunk {
+	if n != expectedChunk {
 		_ = rollbackUpload(session, originalSize)
 		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, "chunk size does not match Content-Range")
 		return
@@ -222,6 +226,11 @@ func (a *API) uploadFinish(w http.ResponseWriter, r *http.Request, rt *route.Rou
 		writeError(w, r, http.StatusRequestEntityTooLarge, codeUnsupported, "upload exceeds the configured maximum blob size")
 		return
 	}
+	if expectedChunk < 0 && n > 0 {
+		_ = rollbackUpload(session, originalSize)
+		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, "Content-Range is required when the final PUT carries bytes")
+		return
+	}
 	if expectedChunk >= 0 && n != expectedChunk {
 		_ = rollbackUpload(session, originalSize)
 		writeError(w, r, http.StatusRequestedRangeNotSatisfiable, codeUnsupported, "final chunk size does not match Content-Range")
@@ -259,10 +268,10 @@ func (a *API) uploadFinish(w http.ResponseWriter, r *http.Request, rt *route.Rou
 
 func parseUploadContentRange(value string, offset int64) (int64, error) {
 	if value == "" { return -1, nil }
-	unit, span, ok := strings.Cut(strings.TrimSpace(value), " ")
-	if !ok || !strings.EqualFold(unit, "bytes") { return -1, fmt.Errorf("invalid Content-Range %q", value) }
-	first, last, ok := strings.Cut(span, "-")
-	if !ok { return -1, fmt.Errorf("invalid Content-Range %q", value) }
+	first, last, ok := strings.Cut(value, "-")
+	if !ok || strings.Contains(last, "-") || !isDecimal(first) || !isDecimal(last) {
+		return -1, fmt.Errorf("invalid Content-Range %q; expected start-end", value)
+	}
 	start, err := strconv.ParseInt(first, 10, 64)
 	if err != nil { return -1, fmt.Errorf("invalid Content-Range %q", value) }
 	end, err := strconv.ParseInt(last, 10, 64)
@@ -270,6 +279,14 @@ func parseUploadContentRange(value string, offset int64) (int64, error) {
 		return -1, fmt.Errorf("Content-Range must begin at byte %d", offset)
 	}
 	return end-start+1, nil
+}
+
+func isDecimal(value string) bool {
+	if value == "" { return false }
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' { return false }
+	}
+	return true
 }
 
 func rollbackUpload(session *uploadSession, size int64) error {

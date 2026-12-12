@@ -216,7 +216,8 @@ func TestChunkedUpload(t *testing.T) {
 			end = len(content)
 		}
 		resp, body := do(t, srv, http.MethodPatch, loc, "alice", "secret",
-			bytes.NewReader(content[off:end]), "Content-Type", "application/octet-stream")
+			bytes.NewReader(content[off:end]), "Content-Type", "application/octet-stream",
+			"Content-Range", fmt.Sprintf("%d-%d", off, end-1))
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("chunk at %d: status = %d: %s", off, resp.StatusCode, body)
 		}
@@ -264,7 +265,7 @@ func TestUploadCancel(t *testing.T) {
 	loc := resp.Header.Get("Location")
 
 	resp, _ = do(t, srv, http.MethodPatch, loc, "alice", "secret",
-		bytes.NewReader([]byte("partial")), "Content-Type", "application/octet-stream")
+		bytes.NewReader([]byte("partial")), "Content-Type", "application/octet-stream", "Content-Range", "0-6")
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("patch: status = %d", resp.StatusCode)
 	}
@@ -531,10 +532,10 @@ func TestUnknownLengthPatchCannotExceedBlobLimit(t *testing.T) {
 	resp, _ := do(t, srv, http.MethodPost, "/v2/team/app/blobs/uploads/", "alice", "secret", nil)
 	loc := resp.Header.Get("Location")
 	tooLarge, _ := do(t, srv, http.MethodPatch, loc, "alice", "secret",
-		io.NopCloser(strings.NewReader("123456789")), "Content-Type", "application/octet-stream")
+		io.NopCloser(strings.NewReader("123456789")), "Content-Type", "application/octet-stream", "Content-Range", "0-8")
 	if tooLarge.StatusCode != http.StatusRequestEntityTooLarge { t.Fatalf("unknown-length PATCH = %d, want 413", tooLarge.StatusCode) }
 	valid, body := do(t, srv, http.MethodPatch, loc, "alice", "secret",
-		bytes.NewReader([]byte("12345678")), "Content-Type", "application/octet-stream")
+		bytes.NewReader([]byte("12345678")), "Content-Type", "application/octet-stream", "Content-Range", "0-7")
 	if valid.StatusCode != http.StatusAccepted { t.Fatalf("retry PATCH = %d: %s", valid.StatusCode, body) }
 	d := digest.FromBytes([]byte("12345678"))
 	finish, finishBody := do(t, srv, http.MethodPut, loc+"?digest="+d.String(), "alice", "secret", nil)
@@ -549,7 +550,7 @@ func TestUnknownLengthFinalPutIsConsumedAndLimited(t *testing.T) {
 	content := "unknown-length"
 	d := digest.FromBytes([]byte(content))
 	finish, _ := do(t, srv, http.MethodPut, loc+"?digest="+d.String(), "alice", "secret",
-		io.NopCloser(strings.NewReader(content)), "Content-Type", "application/octet-stream")
+		io.NopCloser(strings.NewReader(content)), "Content-Type", "application/octet-stream", "Content-Range", "0-13")
 	if finish.StatusCode != http.StatusRequestEntityTooLarge { t.Fatalf("unknown-length PUT = %d, want 413", finish.StatusCode) }
 	if got := a.ActiveUploads(); got != 0 { t.Fatalf("active uploads = %d, want 0", got) }
 }
@@ -563,6 +564,7 @@ func TestFailedPatchRollsBackUnacknowledgedBytes(t *testing.T) {
 	if err != nil { t.Fatalf("Get session: %v", err) }
 	req := httptest.NewRequest(http.MethodPatch, srv.URL+loc, nil)
 	req.Body = &failingUploadBody{}
+	req.Header.Set("Content-Range", "0-2")
 	rec := httptest.NewRecorder()
 	a.uploadAppend(rec, req, session)
 	session.mu.Unlock()
@@ -584,7 +586,7 @@ func TestConcurrentChunksAreSerializedAndRangeChecked(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			resp, _ := do(t, srv, http.MethodPatch, loc, "alice", "secret",
-				bytes.NewReader([]byte("abc")), "Content-Type", "application/octet-stream", "Content-Range", "bytes 0-2")
+				bytes.NewReader([]byte("abc")), "Content-Type", "application/octet-stream", "Content-Range", "0-2")
 			statuses <- resp.StatusCode
 		}()
 	}
