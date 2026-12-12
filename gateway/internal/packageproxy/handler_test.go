@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -67,8 +68,10 @@ func TestPyPIProxyPreservesDevpiPathAndSetsOutsideURL(t *testing.T) {
 }
 
 func TestRejectsEncodedTraversalAndSeparators(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("backend received unsafe path %q", r.URL.RequestURI())
+	var called atomic.Bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called.Store(true)
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer backend.Close()
 
@@ -89,6 +92,9 @@ func TestRejectsEncodedTraversalAndSeparators(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("path %q: status = %d, want 404", path, rec.Code)
 		}
+	}
+	if called.Load() {
+		t.Fatal("backend received a path rejected by the gateway")
 	}
 }
 
