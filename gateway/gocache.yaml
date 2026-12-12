@@ -24,3 +24,21 @@ pacman:
       architectures: [x86_64, aarch64]
     multilib:
       architectures: [x86_64]
+
+# Optional APT integration through an existing apt-cacher-ng service.
+# The public /apt/ prefix is removed before forwarding, leaving the
+# mirror-style /<mirror-host>/<repository-path> URL expected by ACNG.
+#
+# apt:
+#   backend: http://127.0.0.1:3142
+#   prefix: /apt/
+#   strip_prefix: true
+
+# Optional PyPI integration through an existing devpi-server mirror.
+# Keep devpi's native /root/pypi/ path so its relative file links continue
+# to resolve through this gateway.
+#
+# pypi:
+#   backend: http://127.0.0.1:3141
+#   prefix: /root/pypi/
+#   outside_url: https://packages.example.test
