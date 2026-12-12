@@ -15,6 +15,7 @@ import (
 
 	"github.com/arkan/regproxy/gateway/internal/config"
 	"github.com/arkan/regproxy/gateway/internal/gateway"
+	"github.com/arkan/regproxy/gateway/internal/packageproxy"
 	"github.com/arkan/regproxy/gateway/internal/pacman"
 	"github.com/arkan/regproxy/internal/api"
 	ociconfig "github.com/arkan/regproxy/internal/config"
@@ -55,7 +56,33 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler := gateway.New(registry.Handler(), pacmanHandler)
+
+	var aptHandler, pypiHandler http.Handler
+	if cfg.APT.Backend != "" {
+		aptHandler, err = packageproxy.New(
+			cfg.APT.Backend, cfg.APT.Prefix, cfg.APT.StripPrefix, "",
+		)
+		if err != nil {
+			return fmt.Errorf("configure apt backend: %w", err)
+		}
+	}
+	if cfg.PyPI.Backend != "" {
+		pypiHandler, err = packageproxy.New(
+			cfg.PyPI.Backend, cfg.PyPI.Prefix, cfg.PyPI.StripPrefix, cfg.PyPI.OutsideURL,
+		)
+		if err != nil {
+			return fmt.Errorf("configure pypi backend: %w", err)
+		}
+	}
+
+	handler := gateway.New(gateway.Routes{
+		OCI:        registry.Handler(),
+		Pacman:     pacmanHandler,
+		APT:        aptHandler,
+		PyPI:       pypiHandler,
+		APTPrefix:  cfg.APT.Prefix,
+		PyPIPrefix: cfg.PyPI.Prefix,
+	})
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
