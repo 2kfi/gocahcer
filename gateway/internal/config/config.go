@@ -201,7 +201,15 @@ func isUnescapedPathChar(r rune) bool {
 	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
 		return true
 	}
-	return strings.ContainsRune("-._~!func prefixesOverlap(a, b string) bool {
+	switch r {
+	case 45, 46, 95, 126, 33, 36, 38, 39, 40, 41, 42, 43, 44, 59, 61, 58, 64, 47:
+		return true
+	default:
+		return false
+	}
+}
+
+func prefixesOverlap(a, b string) bool {
 	return a != "" && b != "" && (strings.HasPrefix(a, b) || strings.HasPrefix(b, a))
 }'()*+,;=:@/", r)
 }
