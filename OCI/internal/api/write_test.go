@@ -95,7 +95,7 @@ func uploadBlob(t *testing.T, srv *httptest.Server, user, pass string, repo stri
 	}
 
 	finish, body := do(t, srv, http.MethodPut, loc+"?digest="+d.String(), user, pass, bytes.NewReader(content),
-		"Content-Type", "application/octet-stream")
+		"Content-Type", "application/octet-stream", "Content-Range", fmt.Sprintf("0-%d", len(content)-1))
 	if finish.StatusCode != http.StatusCreated {
 		t.Fatalf("upload finish: status = %d: %s", finish.StatusCode, body)
 	}
@@ -162,7 +162,7 @@ func TestUploadDigestIsVerified(t *testing.T) {
 	loc := resp.Header.Get("Location")
 
 	resp, body := do(t, srv, http.MethodPut, loc+"?digest="+claimed.String(), "alice", "secret",
-		bytes.NewReader(content), "Content-Type", "application/octet-stream")
+		bytes.NewReader(content), "Content-Type", "application/octet-stream", "Content-Range", fmt.Sprintf("0-%d", len(content)-1))
 
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400 for a mismatched digest", resp.StatusCode)
@@ -188,7 +188,7 @@ func TestUploadSizeIsVerified(t *testing.T) {
 
 	// Send 10 bytes but declare the digest of 100.
 	resp, body := do(t, srv, http.MethodPut, loc+"?digest="+d.String(), "alice", "secret",
-		bytes.NewReader(content[:10]), "Content-Type", "application/octet-stream")
+		bytes.NewReader(content[:10]), "Content-Type", "application/octet-stream", "Content-Range", "0-9")
 
 	if resp.StatusCode == http.StatusCreated {
 		t.Error("a short upload was accepted")
